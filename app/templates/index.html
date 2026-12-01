@@ -98,6 +98,32 @@
   .flash { color: var(--danger); font-size: 12px; min-height: 16px; margin-top: 6px; }
   .hint { font-size: 12px; color: var(--muted); line-height: 1.6; }
   .hint code { color: var(--a); }
+  .wt-block { margin-bottom: 12px; }
+  .wt-title {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 6px; font-size: 13px;
+  }
+  .wt-title .fname {
+    max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; color: var(--muted); font-size: 12px;
+  }
+  .settle-badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
+  }
+  .settle-badge.RUNNING { background: #0c4a6e; color: #7dd3fc; }
+  .settle-badge.SETTLING { background: #78350f; color: #fcd34d; }
+  .settle-badge.SETTLED { background: #064e3b; color: #6ee7b7; }
+  table.wt { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.wt th, table.wt td {
+    padding: 6px 8px; border-bottom: 1px solid var(--line);
+    text-align: right; white-space: nowrap;
+  }
+  table.wt th:first-child, table.wt td:first-child { text-align: left; }
+  table.wt th { color: var(--muted); font-weight: 500; }
+  table.wt td .acc { color: var(--ok); }
+  table.wt td .rej { color: var(--danger); }
+  table.wt td .run { color: var(--run); }
+  table.wt tr.previous td { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -146,7 +172,17 @@
     </div>
 
     <div class="panel">
-      <h2>4. 调度事件日志</h2>
+      <h2>4. 切片工时（当前 / 上一任务）</h2>
+      <p class="hint" style="margin-top:0">
+        每次尝试从执行器开工计到交件验收、拒收或切片失败，含模拟切片耗时，
+        <b>排队时间不计</b>。瓦片交齐或任务换下后，若仍有在途尝试，
+        任务保持<span style="color:var(--run)">结算中</span>，全部结束才显示已结算。
+      </p>
+      <div id="worktime"></div>
+    </div>
+
+    <div class="panel">
+      <h2>5. 调度事件日志</h2>
       <div id="log"></div>
     </div>
   </div>
@@ -293,7 +329,7 @@ function renderJob(job) {
     <div>瓦片总数<b>${job.total}</b></div>
     <div>已交付 / 切割中 / 待派
       <b>${job.counts.DELIVERED} / ${job.counts.ASSIGNED} / ${job.counts.PENDING}</b></div>
-    <div>状态<b>${job.active ? "进行中" : "已完成"}（${job.duration ?? "-"} s）</b></div>`;
+    <div>状态<b>${job.settle_state_text || (job.active ? "进行中" : "已完成")}（${job.duration ?? "-"} s）</b></div>`;
   document.getElementById("progress").style.width = (job.progress * 100).toFixed(1) + "%";
 }
 
@@ -350,6 +386,47 @@ function renderLog(events) {
   if (atBottom) box.scrollTop = 0;
 }
 
+function renderWorkTime(job, prev) {
+  const box = document.getElementById("worktime");
+  if (!job || !job.job_id) {
+    box.innerHTML = '<div class="muted">上传底图后在此查看两台执行器的切片工时。</div>';
+    return;
+  }
+  const esc = s => (s || "").replace(/[&<>"']/g,
+    ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+  const rows = wt => wt.map(w => `
+    <tr>
+      <td>${esc(w.name)}</td>
+      <td><span class="acc">${w.accepted_seconds.toFixed(2)} s</span>
+        <div class="muted">${w.accepted_attempts} 次</div></td>
+      <td><span class="rej">${w.rejected_seconds.toFixed(2)} s</span>
+        <div class="muted">${w.rejected_attempts} 次</div></td>
+      <td>${w.total_seconds.toFixed(2)} s</td>
+      <td><span class="run">${w.running_attempts}</span></td>
+    </tr>`).join("");
+  const block = (j, label, isPrev) => `
+    <div class="wt-block">
+      <div class="wt-title">
+        <span><b>${label}</b>
+          <span class="fname" title="${esc(j.source_filename)}">${esc(j.source_filename)}</span>
+          <span class="muted">（${j.job_id}）</span>
+          ${j.replaced ? '<span class="muted"> · 已被换下</span>' : ""}
+        </span>
+        <span class="settle-badge ${j.settle_state}">${j.settle_state_text}</span>
+      </div>
+      <table class="wt ${isPrev ? "previous" : ""}">
+        <thead><tr>
+          <th>执行器</th><th>已验收累计用时</th><th>未验收累计用时</th>
+          <th>合计</th><th>在处理尝试</th>
+        </tr></thead>
+        <tbody>${rows(j.worker_time)}</tbody>
+      </table>
+    </div>`;
+  let html = block(job, "当前任务", false);
+  if (prev && prev.job_id) html += block(prev, "上一任务", true);
+  box.innerHTML = html;
+}
+
 async function poll() {
   try {
     const r = await fetch("/api/state");
@@ -357,6 +434,7 @@ async function poll() {
     const s = await r.json();
     renderWorkers(s.workers);
     renderJob(s.job);
+    renderWorkTime(s.job, s.previous_job);
     window.__inflight = new Set(s.workers.map(w => w.in_flight).filter(Boolean));
     renderGrid(s.tiles);
     renderLog(s.events);

@@ -16,14 +16,28 @@ from PIL import Image
 from app.coordinator import (
     ASSIGNED,
     DELIVERED,
+    JOB_SETTLED,
+    JOB_SETTLING,
     OFFLINE,
     ONLINE,
-    PENDING,
     Coordinator,
 )
-from app.tiler import TILE_SIZE, build_grid, cut_tile
+from app.tiler import build_grid, cut_tile
 from app.worker import SimulatedWorker
 from app.web import create_app
+
+
+class FakeClock:
+    """可手动推进的时钟：替换 time.time 后，模拟切片耗时可被精确断言。"""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+
+    def time(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 # ---------------------------------------------------------------- 辅助
@@ -293,6 +307,209 @@ class EndToEndTests(unittest.TestCase):
             lambda: all(t.state == DELIVERED for t in self.coord.tiles.values()),
             timeout=20, label="恢复后共同完成",
         )
+
+
+# ------------------------------------------------------------ 工时与结算
+class WorkTimeTests(unittest.TestCase):
+    """每次尝试从领活开工计时到回交处理；按任务×执行器累计工时。"""
+
+    def setUp(self):
+        self.coord = Coordinator()
+        self.coord.add_worker("worker-1", "执行器 A", 0.1)
+        self.coord.add_worker("worker-2", "执行器 B", 0.1)
+        self.tempdir = tempfile.mkdtemp(prefix="tile-time-")
+        load_test_job(self.coord, self.tempdir, 256 * 2, 256 * 2)  # 4 张
+
+    def _worker_time(self, worker_id):
+        snap = self.coord.snapshot()["job"]["worker_time"]
+        return next(w for w in snap if w["worker_id"] == worker_id)
+
+    def test_attempt_timer_excludes_queue_includes_processing(self):
+        coord = self.coord
+        clock = FakeClock()
+        import app.coordinator as coord_mod
+        orig_time = coord_mod.time.time
+        coord_mod.time.time = clock.time
+        try:
+            # 瓦片在队列里等待 5s（排队时间不应计入工时），然后 A 才领活开工
+            clock.advance(5.0)
+            task = coord.next_task("worker-1")
+            self.assertIsNotNone(task)
+            wt = self._worker_time("worker-1")
+            self.assertEqual(wt["running_attempts"], 1)
+            self.assertEqual(wt["accepted_seconds"], 0.0)
+            self.assertEqual(wt["rejected_seconds"], 0.0)
+
+            # 模拟切片 0.8s（含模拟睡眠语义，全部计入尝试工时）
+            clock.advance(0.8)
+            out = os.path.join(self.tempdir, "job", "tiles", task.spec.filename)
+            cut_tile(task.image_path, task.spec, out)
+            ok, _ = coord.deliver(
+                "worker-1", task.tile_id, task.attempt_id,
+                task.generation, out,
+            )
+            self.assertTrue(ok)
+            wt = self._worker_time("worker-1")
+            self.assertEqual(wt["running_attempts"], 0)
+            self.assertEqual(wt["accepted_attempts"], 1)
+            self.assertAlmostEqual(wt["accepted_seconds"], 0.8, places=2)
+            self.assertEqual(wt["rejected_seconds"], 0.0)
+        finally:
+            coord_mod.time.time = orig_time
+
+    def test_rejected_attempt_counts_as_unaccepted_time(self):
+        coord = self.coord
+        clock = FakeClock()
+        import app.coordinator as coord_mod
+        orig_time = coord_mod.time.time
+        coord_mod.time.time = clock.time
+        try:
+            task = coord.next_task("worker-1")
+            clock.advance(1.2)  # 模拟切片耗时
+            # 掉线重派：瓦片归属变为 B、代次提升，A 的尝试仍在途
+            coord.set_offline("worker-1", "测试掉线")
+            out = os.path.join(self.tempdir, "job", "tiles", task.spec.filename)
+            cut_tile(task.image_path, task.spec, out)
+            ok, reason = coord.deliver(
+                "worker-1", task.tile_id, task.attempt_id,
+                task.generation, out,
+            )
+            self.assertFalse(ok)
+            wt = self._worker_time("worker-1")
+            self.assertEqual(wt["rejected_attempts"], 1)
+            self.assertEqual(wt["accepted_attempts"], 0)
+            self.assertAlmostEqual(wt["rejected_seconds"], 1.2, places=2)
+            self.assertEqual(wt["running_attempts"], 0)
+        finally:
+            coord_mod.time.time = orig_time
+
+    def test_settling_waits_for_inflight_after_all_delivered(self):
+        # A 很慢（2s/片，掉线后保留足够长的在途窗口），B 极快独立补完
+        coord2, threads = start_system(self.tempdir, delay=0.02)
+        try:
+            coord2.set_speed("worker-1", 2.0)
+            coord2.set_speed("worker-2", 0.02)
+            load_test_job(coord2, self.tempdir, 256 * 4, 256 * 4)  # 16 张
+            wait_until(
+                lambda: coord2.workers["worker-1"].in_flight is not None,
+                timeout=5, label="A 开始切割",
+            )
+            coord2.set_offline("worker-1", "测试掉线")
+
+            # B 独立交齐 16 张：任务应停在"结算中"，因为 A 还有 1 次在途尝试
+            wait_until(
+                lambda: all(
+                    t.state == DELIVERED for t in coord2.tiles.values()
+                ),
+                timeout=25, label="B 交齐全部瓦片",
+            )
+            snap = coord2.snapshot()["job"]
+            self.assertFalse(snap["active"])
+            self.assertEqual(snap["settle_state"], JOB_SETTLING)
+            self.assertGreaterEqual(snap["running_attempts"], 1)
+            self.assertIsNone(snap["settled_at"])
+
+            # A 的迟到回交结束后才显示已结算，未验收工时 > 0
+            wait_until(
+                lambda: coord2.snapshot()["job"]["settle_state"]
+                == JOB_SETTLED,
+                timeout=8, label="在途尝试结束后结算",
+            )
+            snap = coord2.snapshot()["job"]
+            self.assertIsNotNone(snap["settled_at"])
+            a = next(w for w in snap["worker_time"]
+                     if w["worker_id"] == "worker-1")
+            b = next(w for w in snap["worker_time"]
+                     if w["worker_id"] == "worker-2")
+            self.assertGreater(a["rejected_seconds"], 0.0)
+            self.assertEqual(a["accepted_attempts"], 0)
+            self.assertGreater(b["accepted_seconds"], 0.0)
+            self.assertEqual(
+                sum(w["running_attempts"] for w in snap["worker_time"]), 0
+            )
+        finally:
+            coord2.stop()
+
+    def test_job_switch_late_attempt_billed_to_old_job(self):
+        # A 很慢保证换图时仍在切；B 极快，换图后立刻承接新图
+        coord, threads = start_system(self.tempdir, delay=0.02)
+        try:
+            coord.set_speed("worker-1", 2.0)
+            coord.set_speed("worker-2", 0.02)
+            load_test_job(coord, self.tempdir, 256 * 4, 256 * 4)  # 旧任务 16 张
+            old_id = coord.job_id
+            wait_until(
+                lambda: coord.workers["worker-1"].in_flight is not None,
+                timeout=5, label="A 在旧任务上开工",
+            )
+            # 换图：旧任务被换下，A 的在途尝试保留
+            new_dir = tempfile.mkdtemp(prefix="tile-time2-")
+            load_test_job(coord, new_dir, 256, 256)  # 新任务 1 张
+            self.assertEqual(coord.active_job_id, coord.job_id)
+            self.assertNotEqual(old_id, coord.job_id)
+
+            old = next(j for j in coord.jobs if j.job_id == old_id)
+            self.assertTrue(old.replaced)
+            self.assertGreaterEqual(old.running_attempt_count, 1)
+
+            # 新图照常受理：空闲执行器 B 立即开切并交齐
+            wait_until(
+                lambda: all(
+                    t.state == DELIVERED for t in coord.tiles.values()
+                ),
+                timeout=15, label="新任务交齐",
+            )
+
+            # 旧任务在途尝试结束（A 迟到回交）后才结算，且计入未验收工时
+            wait_until(
+                lambda: next(
+                    j for j in coord.jobs if j.job_id == old_id
+                ).settled_at is not None,
+                timeout=10, label="旧任务在途尝试结束并结算",
+            )
+            old_snap = coord.snapshot()["previous_job"]
+            self.assertIsNotNone(old_snap)
+            self.assertEqual(old_snap["job_id"], old_id)
+            self.assertEqual(old_snap["settle_state"], JOB_SETTLED)
+            self.assertTrue(old_snap["replaced"])
+            a = next(w for w in old_snap["worker_time"]
+                     if w["worker_id"] == "worker-1")
+            self.assertGreater(a["rejected_seconds"], 0.0)
+            self.assertEqual(a["accepted_attempts"], 0)
+
+            # 新任务页面快照正常，A 之后可参与新任务
+            cur = coord.snapshot()["job"]
+            self.assertNotEqual(cur["job_id"], old_id)
+        finally:
+            coord.stop()
+
+    def test_current_and_previous_job_both_visible(self):
+        coord, threads = start_system(self.tempdir, delay=0.01)
+        try:
+            load_test_job(coord, self.tempdir, 256, 256)  # 任务一：1 张
+            wait_until(
+                lambda: coord.snapshot()["job"]["settle_state"]
+                == JOB_SETTLED,
+                timeout=10, label="任务一结算",
+            )
+            first_id = coord.job_id
+            new_dir = tempfile.mkdtemp(prefix="tile-time3-")
+            load_test_job(coord, new_dir, 256, 256)  # 任务二：1 张
+            wait_until(
+                lambda: coord.snapshot()["job"]["settle_state"]
+                == JOB_SETTLED,
+                timeout=10, label="任务二结算",
+            )
+            snap = coord.snapshot()
+            self.assertEqual(snap["job"]["job_id"], coord.job_id)
+            self.assertEqual(snap["previous_job"]["job_id"], first_id)
+            # 两台执行器的工时行都在
+            self.assertEqual(
+                {w["worker_id"] for w in snap["previous_job"]["worker_time"]},
+                {"worker-1", "worker-2"},
+            )
+        finally:
+            coord.stop()
 
 
 # ------------------------------------------------------------ HTTP API

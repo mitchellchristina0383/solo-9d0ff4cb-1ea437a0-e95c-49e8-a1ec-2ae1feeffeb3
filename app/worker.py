@@ -7,7 +7,12 @@
 掉线语义：
   - 被标记 OFFLINE 后不再领取新任务，心跳停止（协调器看门狗也会判其离线）；
   - 若掉线瞬间手中有正在切割的瓦片，仍会把它切完并尝试交付，
-    由协调器按"任务代次"拒收，从而真实演示迟到结果拒收。
+    由协调器按"任务代次"拒收，从而真实演示迟到结果拒收，
+    该次尝试的用时计入所属任务的未验收工时。
+
+换图语义：
+  - 领活时即锁定该任务的原图与产物目录，任务被换下后仍按旧图切完，
+    回交由协调器归入旧任务档案（换下后的交付一律不验收）。
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import os
 import threading
 from typing import Optional
 
-from .coordinator import Coordinator
+from .coordinator import AssignedTask, Coordinator
 from .tiler import cut_tile
 
 
@@ -51,9 +56,10 @@ class SimulatedWorker(threading.Thread):
             if w.stop_event.is_set():
                 return
 
-            task: Optional[tuple] = coord.next_task(worker_id)
+            task: Optional[AssignedTask] = coord.next_task(worker_id)
             if task is None:
-                # 无活可做：等待唤醒（新任务 / 被偷后重新分配 / 恢复在线）
+                # 无活可做：等待唤醒（新任务 / 被偷后重新分配 / 恢复在线 /
+                # 旧任务在途尝试结束后放行新任务）
                 if not idle_reported:
                     with coord._lock:
                         coord._log(f"{w.name} 空闲，等待任务")
@@ -65,7 +71,6 @@ class SimulatedWorker(threading.Thread):
                 continue
             idle_reported = False
 
-            tile_id, generation, spec = task
             with coord._lock:
                 current = coord.workers[worker_id]
                 offline_now = current.state == "OFFLINE"
@@ -75,32 +80,38 @@ class SimulatedWorker(threading.Thread):
                 # 兜底：直接停手，由重派流程接管。
                 continue
 
-            # 心跳 + 模拟处理耗时
+            # 心跳 + 模拟处理耗时（含在尝试工时内）
             coord.heartbeat(worker_id)
             if not self._interruptible_sleep():
                 return
 
+            output_path = os.path.join(task.output_dir, task.spec.filename)
             try:
-                assert coord.job_dir and coord.image_path
-                output_path = os.path.join(
-                    coord.job_dir, "tiles", spec.filename
-                )
-                cut_tile(coord.image_path, spec, output_path)
+                cut_tile(task.image_path, task.spec, output_path)
             except Exception as exc:  # pragma: no cover - 防御路径
-                coord.task_failed(worker_id, tile_id, generation, str(exc))
+                coord.task_failed(
+                    worker_id,
+                    task.tile_id,
+                    task.attempt_id,
+                    task.generation,
+                    str(exc),
+                )
                 continue
 
             accepted, reason = coord.deliver(
-                worker_id, tile_id, generation, output_path
+                worker_id,
+                task.tile_id,
+                task.attempt_id,
+                task.generation,
+                output_path,
             )
             if not accepted:
-                # 拒收说明协调器已把瓦片重派；删除本机这份迟到产物，避免混淆
+                # 拒收说明协调器已把瓦片重派或任务已换下；
+                # 删除本机这份迟到产物，避免混淆
                 try:
                     if os.path.exists(output_path):
                         os.remove(output_path)
                 except OSError:
                     pass
-                # 离线执行器交付被拒后进入空转，等待恢复在线
-                with coord._lock:
-                    if coord.workers[worker_id].state == "OFFLINE":
-                        coord.workers[worker_id].in_flight = None
+                # 尝试标记由协调器统一清理（current_attempt_id / in_flight），
+                # 离线执行器随后进入空转，等待恢复在线

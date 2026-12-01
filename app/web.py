@@ -79,6 +79,7 @@ def create_app(
         if ext not in ALLOWED_EXTENSIONS:
             abort(400, description=f"不支持的图片格式 .{ext}")
 
+        # 任务 id 由 web 层生成并传入协调器，保证上传响应、快照与产物目录一致
         job_id = uuid.uuid4().hex[:12]
         job_dir = os.path.join(data_dir, "jobs", job_id)
         os.makedirs(os.path.join(job_dir, "tiles"), exist_ok=True)
@@ -98,6 +99,7 @@ def create_app(
             job_dir=job_dir,
             width=width,
             height=height,
+            job_id=job_id,
         )
         return jsonify(
             {
